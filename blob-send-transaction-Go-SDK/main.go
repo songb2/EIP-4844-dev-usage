@@ -3,9 +3,10 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/rand"
-	"math/big"
+	crand "crypto/rand"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
@@ -32,7 +33,7 @@ func main() {
 	glogger.Verbosity(log.LevelInfo)
 	log.SetDefault(log.NewLogger(glogger))
 
-	err := godotenv.Load("../.env")
+	err := godotenv.Load(".env")
 	if err != nil {
 		log.Crit("failed to load .env file", "err", err)
 	}
@@ -47,6 +48,7 @@ func main() {
 		log.Crit("failed to cast public key to ECDSA")
 	}
 	fromAddress := crypto.PubkeyToAddress(*publicKeyECDSA)
+	print("from address: ", fromAddress.Hex())
 
 	rpcClient, err := rpc.Dial(os.Getenv("RPC_PROVIDER_URL"))
 	if err != nil {
@@ -61,17 +63,20 @@ func main() {
 		log.Crit("failed to get network ID", "err", err)
 	}
 
+	// get starting nonce
 	nonce, err := ethClient.PendingNonceAt(context.Background(), fromAddress)
 	if err != nil {
 		log.Crit("failed to get pending nonce", "err", err)
 	}
 
 	gasTipCap, err := ethClient.SuggestGasTipCap(context.Background())
+	println("suggested gasTipCap:", gasTipCap.String())
 	if err != nil {
 		log.Crit("failed to get suggest gas tip cap", "err", err)
 	}
 
 	gasFeeCap, err := ethClient.SuggestGasPrice(context.Background())
+	println("suggested gasFeeCap:", gasFeeCap.String())
 	if err != nil {
 		log.Crit("failed to get suggest gas price", "err", err)
 	}
@@ -84,6 +89,7 @@ func main() {
 	}
 
 	gasLimitWithoutAccessList, err := ethClient.EstimateGas(context.Background(), msg)
+	println("gasLimitWithoutAccessList:", gasLimitWithoutAccessList)
 	if err != nil {
 		log.Crit("failed to estimate gas", "err", err)
 	}
@@ -113,131 +119,211 @@ func main() {
 
 	log.Info("blob gas info", "excessBlobGas", parentExcessBlobGas, "blobFeeCap", blobFeeCap)
 
-	blob := randBlob()
-	sideCar := makeSidecar([]kzg4844.Blob{blob})
-	blobHashes := sideCar.BlobHashes()
+	// send 1000 transactions sequentially (按 nonce 顺序发送)
+	const totalTx = 5
+	const poolLimit = uint64(20) // node's per-account pooled tx limit (adjust if needed)
+	// var signedTx1, signedTx2 *types.Transaction
+	signedTxs := make([]*types.Transaction, 0, totalTx)
+	for i := 0; i < totalTx; i++ {
+		// assign and advance nonce in order
+		txNonce := nonce
+		nonce++
+		log.Info("preparing tx", "idx", i, "nonce", txNonce)
 
-	blobTx := &types.BlobTx{
-		ChainID:    uint256.MustFromBig(chainID),
-		Nonce:      nonce,
-		GasTipCap:  uint256.MustFromBig(gasTipCap),
-		GasFeeCap:  uint256.MustFromBig(gasFeeCap),
-		Gas:        gasLimitWithAccessList * 12 / 10,
-		To:         fromAddress,
-		BlobFeeCap: uint256.MustFromBig(blobFeeCap),
-		BlobHashes: blobHashes,
-		Sidecar:    sideCar,
-	}
+		// // wait until pending pool is below limit to avoid `account limit exceeded`
+		// for {
+		// 	pc, perr := pendingCount(context.Background(), ethClient, fromAddress)
+		// 	if perr != nil {
+		// 		log.Warn("failed to get pending count, will retry", "err", perr)
+		// 		time.Sleep(1 * time.Second)
+		// 		continue
+		// 	}
+		// 	if pc >= poolLimit {
+		// 		log.Info("pending pool full, waiting", "pending", pc, "limit", poolLimit)
+		// 		time.Sleep(1 * time.Second)
+		// 		continue
+		// 	}
+		// 	break
+		// }
 
-	if accessList != nil {
-		blobTx.AccessList = *accessList
-	}
+		// create unique blob and sidecar per tx
+		blob := randBlob()
+		sideCar := makeSidecar([]kzg4844.Blob{blob})
+		blobHashes := sideCar.BlobHashes()
 
-	auth, err := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
-	if err != nil {
-		log.Crit("failed to create transactor", "chainID", chainID, "err", err)
-	}
+		tx := &types.BlobTx{
+			ChainID:    uint256.MustFromBig(chainID),
+			Nonce:      txNonce,
+			GasTipCap:  uint256.MustFromBig(gasTipCap),
+			GasFeeCap:  uint256.MustFromBig(gasFeeCap),
+			Gas:        gasLimitWithAccessList * 12 / 10,
+			To:         fromAddress,
+			BlobFeeCap: uint256.MustFromBig(blobFeeCap),
+			BlobHashes: blobHashes,
+			Sidecar:    sideCar,
+		}
 
-	signedTx, err := auth.Signer(auth.From, types.NewTx(blobTx))
-	if err != nil {
-		log.Crit("failed to sign the transaction", "err", err)
-	}
+		if accessList != nil {
+			tx.AccessList = *accessList
+		}
 
-	err = ethClient.SendTransaction(context.Background(), signedTx)
-	if err != nil {
-		log.Crit("failed to send the transaction", "err", err)
-	}
+		auth, err := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
+		if err != nil {
+			log.Crit("failed to create transactor", "chainID", chainID, "err", err)
+		}
 
-	log.Info("transaction parameters",
-		"hash", signedTx.Hash().String(),
-		"chainID", signedTx.ChainId(),
-		"nonce", signedTx.Nonce(),
-		"gasTipCap", signedTx.GasTipCap(),
-		"gasFeeCap", signedTx.GasFeeCap(),
-		"gasLimit", signedTx.Gas(),
-		"to", signedTx.To(),
-		"accessList", signedTx.AccessList(),
-		"data", signedTx.Data(),
-		"blobFeeCap", signedTx.BlobGasFeeCap(),
-		"blobHashes", signedTx.BlobHashes())
-
-	log.Info("Waiting for transaction to be mined...")
-
-	escalateBlockNumber := uint64(4)
-	submitBlockNumber := (*parentHeader).Number.Uint64()
-	var receipt *types.Receipt
-	for {
-		time.Sleep(15 * time.Second)
-
-		_, isPending, err := ethClient.TransactionByHash(context.Background(), signedTx.Hash())
-		if err != nil || isPending {
-			log.Warn("failed to get transaction by hash or the tx is still pending", "hash", signedTx.Hash().String(), "err", err, "isPending", isPending)
-
-			currentBlockNumber, err := ethClient.BlockNumber(context.Background())
-			if err != nil {
-				log.Crit("failed to get current block number", "err", err)
-			}
-
-			if currentBlockNumber >= submitBlockNumber+escalateBlockNumber {
-				gasTipCap = new(big.Int).Mul(gasTipCap, big.NewInt(escalateMultiplier))
-				gasFeeCap = new(big.Int).Mul(gasFeeCap, big.NewInt(escalateMultiplier))
-				blobFeeCap = new(big.Int).Mul(blobFeeCap, big.NewInt(escalateMultiplier))
-
-				tx := types.NewTx(&types.BlobTx{
-					ChainID:    uint256.MustFromBig(chainID),
-					Nonce:      nonce,
-					GasTipCap:  uint256.MustFromBig(gasTipCap),
-					GasFeeCap:  uint256.MustFromBig(gasFeeCap),
-					Gas:        gasLimitWithAccessList * 12 / 10,
-					To:         fromAddress,
-					BlobFeeCap: uint256.MustFromBig(blobFeeCap),
-					BlobHashes: blobHashes,
-					Sidecar:    sideCar,
-				})
-
-				auth, err := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
-				if err != nil {
-					log.Crit("failed to create transactor", "chainID", chainID, "err", err)
-				}
-
-				signedTx, err = auth.Signer(auth.From, tx)
-				if err != nil {
-					log.Crit("failed to sign the transaction", "err", err)
-				}
-
-				err = ethClient.SendTransaction(context.Background(), signedTx)
-				if err != nil {
-					log.Crit("failed to send the transaction", "err", err)
-				}
-
-				log.Info("escalating gas prices and resending transaction",
-					"hash", signedTx.Hash().String(),
-					"chainID", signedTx.ChainId(),
-					"nonce", signedTx.Nonce(),
-					"gasTipCap", signedTx.GasTipCap(),
-					"gasFeeCap", signedTx.GasFeeCap(),
-					"gasLimit", signedTx.Gas(),
-					"to", signedTx.To(),
-					"blobFeeCap", signedTx.BlobGasFeeCap(),
-					"blobHashes", signedTx.BlobHashes())
-
-				submitBlockNumber = currentBlockNumber
-			}
-
+		signedTx, err := auth.Signer(auth.From, types.NewTx(tx))
+		if err != nil {
+			log.Error("failed to sign tx", "idx", i, "nonce", txNonce, "err", err)
 			continue
 		}
 
-		receipt, err = ethClient.TransactionReceipt(context.Background(), signedTx.Hash())
+		// try sending; if error occurs, log and attempt to refresh pending nonce and retry once
+		err = ethClient.SendTransaction(context.Background(), signedTx)
 		if err != nil {
-			log.Crit("failed to get transaction receipt", "err", err)
-		}
-		break
-	}
+			// Detect pool-limit errors vs nonce-gapped errors
+			log.Error("failed to send tx", "idx", i, "nonce", txNonce, "err", err)
 
-	if receipt.Status == types.ReceiptStatusSuccessful {
-		log.Info("Transaction mined successfully with status 1 in block", "blockNumber", receipt.BlockNumber.Uint64())
-	} else {
-		log.Info("Transaction failed with status 0 in block", "blockNumber", receipt.BlockNumber.Uint64())
+			// If error contains 'account limit exceeded' (pooled N txs), wait until pool drains then retry current tx
+			if err.Error() == "account limit exceeded: pooled 16 txs" || contains(err.Error(), "account limit exceeded") {
+				// wait until pending count drops below limit
+				for {
+					pc, perr := pendingCount(context.Background(), ethClient, fromAddress)
+					log.Info("tx pool status during backoff", "pending", pc, "limit", poolLimit)
+					if perr != nil {
+						log.Warn("failed to get pending count during backoff", "err", perr)
+						time.Sleep(1 * time.Second)
+						continue
+					}
+					if pc >= poolLimit {
+						log.Info("still full, sleeping before retry", "pending", pc)
+						time.Sleep(2 * time.Second)
+						continue
+					}
+					break
+				}
+
+				// retry signing & sending once
+				auth2, aerr := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
+				if aerr != nil {
+					log.Error("failed to create transactor for retry", "err", aerr)
+					continue
+				}
+				signedTx2, serr := auth2.Signer(auth2.From, types.NewTx(tx))
+				if serr != nil {
+					log.Error("failed to sign tx for retry", "err", serr)
+					continue
+				}
+				if sendErr := ethClient.SendTransaction(context.Background(), signedTx2); sendErr != nil {
+					log.Error("retry send failed", "idx", i, "err", sendErr)
+					continue
+				}
+				log.Info("sent tx on retry after pool drain", "idx", i, "nonce", tx.Nonce)
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+
+			// For other errors (nonce too high), try to refresh pending nonce and resync
+			refreshed, rerr := ethClient.PendingNonceAt(context.Background(), fromAddress)
+			if rerr != nil {
+				log.Error("failed to refresh pending nonce", "err", rerr)
+				continue
+			}
+			if refreshed > txNonce {
+				log.Warn("skipping tx due to refreshed nonce > txNonce", "idx", i, "txNonce", txNonce, "refreshed", refreshed)
+				nonce = refreshed
+				continue
+			}
+
+			// otherwise, attempt one retry with refreshed nonce
+			tx.Nonce = refreshed
+			auth2, aerr := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
+			if aerr != nil {
+				log.Error("failed to create transactor for retry", "err", aerr)
+				continue
+			}
+			signedTx2, serr := auth2.Signer(auth2.From, types.NewTx(tx))
+			if serr != nil {
+				log.Error("failed to sign tx for retry", "err", serr)
+				continue
+			}
+			if sendErr := ethClient.SendTransaction(context.Background(), signedTx2); sendErr != nil {
+				log.Error("retry send failed", "idx", i, "err", sendErr)
+				nonce = refreshed + 1
+				continue
+			}
+			log.Info("sent tx on retry", "idx", i, "nonce", refreshed)
+			nonce = refreshed + 1
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+
+		log.Info("sent tx", "idx", i, "hash", signedTx.Hash().Hex(), "nonce", signedTx.Nonce())
+		// switch i {
+		// 	case 0:
+		// 		signedTx1 = signedTx
+		// 	case 1:
+		// 		signedTx2 = signedTx
+		// }
+		signedTxs = append(signedTxs, signedTx)
+		// small pause so node updates pending nonce; adjust if you want more throughput
+		// time.Sleep(50 * time.Millisecond)
+	}
+	
+	// 开始轮询交易池状态
+	pollTxPoolAndReceipts(ethClient, fromAddress.Hex(), signedTxs)
+
+	log.Info("all transactions issued in order")
+}
+
+// 轮询 txpool 状态 + 查询最终上链状态
+const pollInterval = 5 * time.Second
+func pollTxPoolAndReceipts(client *ethclient.Client, fromAddr string, signedTxs []*types.Transaction) {
+	fmt.Println("\n=== 开始轮询 txpool_content 和交易上链状态 ===")
+
+	done := make([]bool, len(signedTxs))
+	start := time.Now()
+
+	for {
+		var txpool map[string]map[string]map[string]interface{}
+		err := client.Client().CallContext(context.Background(), &txpool, "txpool_content")
+		if err != nil {
+			fmt.Println("查询 txpool_content 失败:", err)
+			time.Sleep(pollInterval)
+			continue
+		}
+
+		pendingCount := len(txpool["pending"][fromAddr])
+		queuedCount := len(txpool["queued"][fromAddr])
+
+		fmt.Printf("[%s] Pending: %d, Queued: %d\n", time.Now().Format("15:04:05"), pendingCount, queuedCount)
+
+		allDone := true
+		for i, tx := range signedTxs {
+			if done[i] {
+				continue
+			}
+			receipt, err := client.TransactionReceipt(context.Background(), tx.Hash())
+			if err == nil && receipt != nil {
+				fmt.Printf("✅ Tx #%d 已上链！哈希: %s, 区块号: %d, 状态: %v\n",
+					i, tx.Hash().Hex(), receipt.BlockNumber.Uint64(), receipt.Status)
+				done[i] = true
+			} else {
+				allDone = false
+			}
+		}
+
+		if allDone {
+			fmt.Println("✅ 所有交易均已上链，结束轮询。")
+			break
+		}
+
+		if time.Since(start) > 60*time.Minute {
+			fmt.Println("⚠️ 超过60分钟仍未完成，可能交易被丢弃或余额不足。")
+			break
+		}
+
+		time.Sleep(pollInterval)
 	}
 }
 
@@ -273,7 +359,7 @@ func randBlob() kzg4844.Blob {
 
 func randFieldElement() [32]byte {
 	bytes := make([]byte, 32)
-	_, err := rand.Read(bytes)
+	_, err := crand.Read(bytes)
 	if err != nil {
 		panic("failed to get random field element")
 	}
@@ -304,3 +390,23 @@ func finetuneAccessList(accessList *types.AccessList, gasLimitWithAccessList uin
 	}
 	return &newAccessList, gasLimitWithAccessList
 }
+
+// pendingCount returns the number of pending transactions for an account as seen by the node.
+func pendingCount(ctx context.Context, client *ethclient.Client, addr common.Address) (uint64, error) {
+	// pendingNonce is the nonce for next pending tx
+	pendingNonce, err := client.PendingNonceAt(ctx, addr)
+	if err != nil {
+		return 0, err
+	}
+	// latestNonce is the nonce for the latest mined tx
+	latestNonce, err := client.NonceAt(ctx, addr, nil)
+	if err != nil {
+		return 0, err
+	}
+	if pendingNonce <= latestNonce {
+		return 0, nil
+	}
+	return pendingNonce - latestNonce, nil
+}
+
+func contains(s, sub string) bool { return strings.Contains(s, sub) }
