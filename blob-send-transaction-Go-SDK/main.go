@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ecdsa"
 	crand "crypto/rand"
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 	"time"
@@ -14,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -26,7 +27,8 @@ import (
 	"github.com/joho/godotenv"
 )
 
-const escalateMultiplier = 2
+const escalateMultiplier = 1
+
 
 func main() {
 	glogger := log.NewGlogHandler(log.NewTerminalHandler(os.Stderr, true))
@@ -48,7 +50,7 @@ func main() {
 		log.Crit("failed to cast public key to ECDSA")
 	}
 	fromAddress := crypto.PubkeyToAddress(*publicKeyECDSA)
-	print("from address: ", fromAddress.Hex())
+	fmt.Println("from address: ", fromAddress.Hex())
 
 	rpcClient, err := rpc.Dial(os.Getenv("RPC_PROVIDER_URL"))
 	if err != nil {
@@ -65,22 +67,94 @@ func main() {
 
 	// get starting nonce
 	nonce, err := ethClient.PendingNonceAt(context.Background(), fromAddress)
+	println("pending nonce:", nonce)
+
 	if err != nil {
 		log.Crit("failed to get pending nonce", "err", err)
 	}
 
 	gasTipCap, err := ethClient.SuggestGasTipCap(context.Background())
+	gasTipCap = new(big.Int).Mul(gasTipCap, big.NewInt(escalateMultiplier))
 	println("suggested gasTipCap:", gasTipCap.String())
 	if err != nil {
 		log.Crit("failed to get suggest gas tip cap", "err", err)
 	}
 
 	gasFeeCap, err := ethClient.SuggestGasPrice(context.Background())
+	gasFeeCap = new(big.Int).Mul(gasFeeCap, big.NewInt(escalateMultiplier))
 	println("suggested gasFeeCap:", gasFeeCap.String())
 	if err != nil {
 		log.Crit("failed to get suggest gas price", "err", err)
 	}
 
+	addr := strings.ToLower(fromAddress.Hex())
+
+	var txpool map[string]map[string]map[string]interface{}
+	if err := ethClient.Client().CallContext(context.Background(), &txpool, "txpool_content"); err == nil {
+		// 把整个结构打印出来，便于调试
+		data, _ := json.MarshalIndent(txpool, "", "  ")
+		fmt.Println(string(data))
+
+		if pending, ok := txpool["pending"][addr]; ok {
+			for nonce, tx := range pending {
+				fmt.Printf("pending tx nonce=%s tx=%v\n", nonce, tx)
+			}
+		} else {
+			fmt.Println("本地址在 pending map 中不存在")
+		}
+	}
+
+	var status struct{ Pending, Queued string }
+	ethClient.Client().CallContext(context.Background(), &status, "txpool_status")
+	fmt.Println("pool pending/queued:", status.Pending, status.Queued)
+
+
+	latest, _ := ethClient.NonceAt(context.Background(), fromAddress, nil)          // 链上已确认 nonce
+	pending, _ := ethClient.PendingNonceAt(context.Background(), fromAddress)      // 下一个可用 nonce
+	count := pending - latest                                     // 也可以直接用 pendingCount(ctx,...)
+	fmt.Printf("链上已确认 nonce=%d, pending nonce=%d, 计算的 pending count=%d\n", latest, pending, count)
+
+	// // 如果检测到 pending count > 0，尝试发送一个替换交易覆盖最小 pending nonce（latest）
+	// if count > 0 {
+	// 	log.Info("检测到账户有 pending 交易，尝试发送替换交易覆盖最小 pending nonce", "latest", latest, "pending", pending, "count", count)
+
+	// 	replacementNonce := latest
+	// 	// 提高费用以提高被矿工接受的概率
+	// 	factor := int64(escalateMultiplier * 5)
+	// 	// newTip := new(big.Int).Mul(gasTipCap, big.NewInt(factor))
+	// 	newFee := new(big.Int).Mul(gasFeeCap, big.NewInt(factor))
+
+	// 	// 这里使用 LegacyTx（兼容性好）发送一个 0 ETH 的自发自收交易以覆盖卡住的 nonce
+	// 	repTx := types.NewTx(&types.LegacyTx{
+	// 		Nonce:    replacementNonce,
+	// 		GasPrice: newFee,
+	// 		Gas:      21000,
+	// 		To:       &fromAddress,
+	// 		Value:    big.NewInt(0),
+	// 		Data:     nil,
+	// 	})
+
+	// 	authRep, aerr := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
+	// 	if aerr != nil {
+	// 		log.Error("创建替换交易 transactor 失败", "err", aerr)
+	// 	} else {
+	// 		signedRep, sErr := authRep.Signer(authRep.From, repTx)
+	// 		if sErr != nil {
+	// 			log.Error("签名替换交易失败", "err", sErr)
+	// 		} else {
+	// 			if sendErr := ethClient.SendTransaction(context.Background(), signedRep); sendErr != nil {
+	// 				log.Error("发送替换交易失败", "nonce", replacementNonce, "err", sendErr)
+	// 			} else {
+	// 				log.Info("替换交易已发送", "nonce", replacementNonce, "hash", signedRep.Hash().Hex())
+	// 				// 等待短暂时间，让节点更新 pending 状态
+	// 				time.Sleep(3 * time.Second)
+	// 			}
+	// 		}
+	// 	}
+	// }
+
+
+	
 	msg := ethereum.CallMsg{
 		From:      fromAddress,
 		To:        &fromAddress,
@@ -114,20 +188,23 @@ func main() {
 	if err != nil {
 		log.Crit("failed to get previous block header", "err", err)
 	}
-	parentExcessBlobGas := eip4844.CalcExcessBlobGas(*parentHeader.ExcessBlobGas, *parentHeader.BlobGasUsed)
-	blobFeeCap := eip4844.CalcBlobFee(parentExcessBlobGas)
+	// Use the ExcessBlobGas from parent header for pending block
+	parentExcessBlobGas := *parentHeader.ExcessBlobGas
+	// Calculate blob fee: fakeExponential(1, excessBlobGas) = 2^(excessBlobGas/131072)
+	blobFeeCap := fakeExponential(1, parentExcessBlobGas)
+	blobFeeCap = new(big.Int).Mul(blobFeeCap, big.NewInt(escalateMultiplier))
 
 	log.Info("blob gas info", "excessBlobGas", parentExcessBlobGas, "blobFeeCap", blobFeeCap)
 
 	// send 1000 transactions sequentially (按 nonce 顺序发送)
-	const totalTx = 5
-	const poolLimit = uint64(20) // node's per-account pooled tx limit (adjust if needed)
+	const totalTx = 1000
+	const poolLimit = uint64(16) // node's per-account pooled tx limit (adjust if needed)
 	// var signedTx1, signedTx2 *types.Transaction
 	signedTxs := make([]*types.Transaction, 0, totalTx)
 	for i := 0; i < totalTx; i++ {
 		// assign and advance nonce in order
-		txNonce := nonce
-		nonce++
+		txNonce := latest
+		latest++
 		log.Info("preparing tx", "idx", i, "nonce", txNonce)
 
 		// // wait until pending pool is below limit to avoid `account limit exceeded`
@@ -334,14 +411,15 @@ func makeSidecar(blobs []kzg4844.Blob) *types.BlobTxSidecar {
 	)
 
 	for _, blob := range blobs {
-		c, _ := kzg4844.BlobToCommitment(blob)
-		p, _ := kzg4844.ComputeBlobProof(blob, c)
+		c, _ := kzg4844.BlobToCommitment(&blob)
+		p, _ := kzg4844.ComputeBlobProof(&blob, c)
 
 		commitments = append(commitments, c)
 		proofs = append(proofs, p)
 	}
 
 	return &types.BlobTxSidecar{
+		Version:     types.BlobSidecarVersion0,  // <-- 显式设置 version 0
 		Blobs:       blobs,
 		Commitments: commitments,
 		Proofs:      proofs,
@@ -410,3 +488,25 @@ func pendingCount(ctx context.Context, client *ethclient.Client, addr common.Add
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// fakeExponential implements the EIP-4844 blob fee calculation formula
+// fee = 2^(excessBlobGas / 131072) in a truncated exponential manner
+// When excessBlobGas is 0, returns factor (minimum blob fee)
+func fakeExponential(factor uint64, denominator uint64) *big.Int {
+	if denominator == 0 {
+		return big.NewInt(int64(factor))
+	}
+
+	var (
+		result    = big.NewInt(int64(factor))
+		num       = big.NewInt(int64(factor))
+		denom     = big.NewInt(int64(denominator))
+		precision = uint64(10)
+	)
+	for i := uint64(1); i < precision; i++ {
+		result.Add(result, new(big.Int).Div(new(big.Int).Mul(num, big.NewInt(int64(i))), denom))
+		num.Mul(num, denom)
+		num.Div(num, big.NewInt(int64(i+1)))
+	}
+	return result.Div(result, big.NewInt(int64(precision)))
+}
